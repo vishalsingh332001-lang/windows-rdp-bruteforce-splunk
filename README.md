@@ -1,68 +1,76 @@
-# windows-rdp-bruteforce-splunk
-SOC L1 investigation of a simulated Active Directory RDP brute-force attack using Splunk, Windows Event Logs (4625, 4624, 4740), and Sysmon.
+# **Windows RDP Brute-Force & Account Compromise Investigation**
 
-# Active Directory Brute-Force & Suspicious RDP Login Investigation
+## **What Happened**
+I saw a spike in failed login alerts (`Event ID 4625`) coming from `DC01.corp.local` over a short 4-minute window. I pulled the logs in Splunk to check if it was just a misconfigured service account or an external brute-force attack, and ended up finding a successful RDP login followed by post-login recon commands.
 
-## Overview
-This project documents a Tier 1 SOC investigation into a spike of failed login alerts on a Windows Server. The goal was to figure out if it was just a user forgetting their password, a misconfigured service account, or an actual brute-force attack that led to a compromise.
-
-## Tools & Log Sources
+## **Logs & Tools Used**
 * **SIEM:** Splunk Enterprise
-* **Logs Analyzed:** Windows Security Event Logs (`4625`, `4624`, `4740`) and Sysmon (`Event ID 1` – Process Creation)
-* **Threat Intel:** AbuseIPDB, VirusTotal
+* **Windows Logs:** Security Event Logs (`4625`, `4624`, `4740`) and Sysmon (`Event ID 1`)
+* **OSINT:** AbuseIPDB
 
 ---
 
-## Investigation Steps
+## **Investigation Notes**
 
-### 1. Checking the Failed Login Spike (Event ID 4625)
-Started by running a Splunk query to see which source IP and usernames were generating the most failed logins over the last hour.
+### **1. Checking the Failed Login Spike (Event ID 4625)**
+First thing I did was group the failed logins by source IP, target username, and logon type to see where the traffic was coming from:
+<img width="1270" height="543" alt="splunk" src="https://github.com/user-attachments/assets/0431bef9-0865-48e1-918c-33131d548d53" />
 
-```spl
 index=windows EventCode=4625
 | stats count by src_ip, TargetUserName, Logon_Type
-| sort -count
+All failed attempts came from one external IP: 45.134.26.18
 
+They all used Logon Type 10 (Remote Desktop / RDP)
 
-Findings:
+The attacker hit Administrator, admin, and backup_svc with 142 failed attempts each
 
-Source IP 45.134.26.18 generated 142 failed login attempts in 4 minutes.
+2. Checking IP Reputation on AbuseIPDB
+I ran 45.134.26.18 through AbuseIPDB to confirm if it was a known scanner:
 
-Almost all attempts used Logon Type 10 (Remote Desktop / RDP) and targeted common accounts (Administrator, admin, backup_svc).
+<img width="1294" height="720" alt="AB" src="https://github.com/user-attachments/assets/b68302d8-9b12-400d-a59c-7727d3ea80fd" />
 
-Checked 45.134.26.18 on AbuseIPDB — flagged with a 100% confidence score for SSH/RDP scanning.
+Abuse Confidence Score: 100% (384 reports)
 
-2. Checking for Account Lockouts & Successful Logins (Event ID 4740 & 4624)
-Next, I checked if any account actually got locked out or if the attacker managed to guess a valid password.
+ISP / Usage: Serverel Inc. (Data Center / Web Hosting)
+
+Recent reports all mentioned RDP brute-forcing and port scanning
+3. Checking for Lockouts and Successful Logins (Event IDs 4740 & 4624)
+Next, I checked if any accounts got locked out or if the attacker actually guessed a password:
+
+<img width="1297" height="475" alt="WhatsApp Image 2026-12-08 at 2 41 01 PM" src="https://github.com/user-attachments/assets/fb372f00-5ab7-460d-a112-9e3785dae74a" />
 
 Splunk SPL
 index=windows (EventCode=4624 OR EventCode=4740) src_ip="45.134.26.18"
 | table _time, EventCode, TargetUserName, src_ip, Logon_Type
-Findings:
+14:19:02 — Administrator got locked out (Event ID 4740)
 
-Administrator was locked out (Event ID 4740).
+14:22:19 — backup_svc had a successful RDP login (Event ID 4624, Logon_Type=10) from 45.134.26.18
 
-Critical finding: One successful RDP login (Event ID 4624, Logon Type 10) occurred for backup_svc from 45.134.26.18 at 14:22:19 UTC.
-
-3. Checking Post-Login Activity (Sysmon Event ID 1)
-Since the attacker got in, I checked Sysmon process creation logs for backup_svc right after 14:22:19 UTC to see what they ran.
+4. Checking Post-Login Commands (Sysmon Event ID 1)
+Since backup_svc was compromised, I checked Sysmon process creation logs on DC01.corp.local right after 14:22:19 to see what the attacker ran:
+<img width="1279" height="415" alt="WhatsApp Image 2026-12-08 at 2 59 58 PM" src="https://github.com/user-attachments/assets/ac79a352-417d-495d-b939-d43c8534236c" />
 
 Splunk SPL
 index=sysmon EventCode=1 User="*backup_svc*"
 | table _time, ComputerName, Image, CommandLine, ParentImage
-Findings:
+14:22:34 — Spawned cmd.exe and ran whoami /priv
 
-Within 30 seconds of logging in, the session spawned cmd.exe and ran whoami /priv and net group "Domain Admins" /domain.
+14:22:48 — Ran net group "Domain Admins" /domain to enumerate domain admins
 
-Confirmed this was an active, hands-on-keyboard compromise and not a false positive.
+IOCs Found
+Attacker IP: 45.134.26.18
 
-Verdict & Actions Taken
-Verdict: True Positive – RDP Brute-Force resulting in Account Compromise (MITRE ATT&CK: T1110.001 & T1078).
+Compromised Account: CORP\backup_svc
 
-L1 Actions:
+Target Server: DC01.corp.local
+
+Commands Executed: whoami /priv, net group "Domain Admins" /domain
+
+Actions Taken
+Verdict: True Positive — External RDP brute-force leading to account compromise (T1110.001, T1078).
 
 Blocked 45.134.26.18 on the perimeter firewall.
 
-Disabled the backup_svc account in Active Directory to cut off active access.
+Disabled the backup_svc account in Active Directory and killed active RDP sessions on DC01.corp.local.
 
-Escalated to SOC Tier 2 with the full timeline and Sysmon logs for host isolation and deeper forensic review.
+Escalated to Tier 2 for host isolation and password rese
